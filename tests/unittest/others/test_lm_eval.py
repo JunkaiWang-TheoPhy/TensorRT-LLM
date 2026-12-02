@@ -39,6 +39,8 @@ import importlib
 import os
 import threading
 import time
+from collections import Counter
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import click
@@ -66,6 +68,30 @@ from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize("limit, expected", [(0, 0), (2, 2), (4, 4), (6, 6), (12, 8), (None, 8)])
+def test_mmlu_respects_total_sample_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int | None, expected: int
+) -> None:
+    from tensorrt_llm.evaluate.mmlu import MMLU
+
+    counts = {"anatomy": 1, "astronomy": 3, "physics": 4}
+    monkeypatch.setattr(MMLU, "SUBJECT_TO_SUBCATEGORIES", dict.fromkeys(counts))
+    for split in ("dev", "test"):
+        (tmp_path / split).mkdir()
+        for subject, count in counts.items():
+            rows = "".join(f"{subject} question {i},a,b,c,d,A\n" for i in range(count))
+            (tmp_path / split / f"{subject}_{split}.csv").write_text(rows, encoding="utf-8")
+
+    evaluator = MMLU(dataset_path=str(tmp_path), num_samples=limit, num_fewshot=0)
+    samples = list(evaluator.generate_samples())
+    assert len(samples) == expected
+    by_subject = Counter(subject for _, _, _, subject in samples)
+    if limit == 2:
+        assert sorted(by_subject.values()) == [1, 1]
+    if limit == 6:
+        assert sorted(by_subject.values()) == [1, 2, 3]
 
 
 # ===========================================================================

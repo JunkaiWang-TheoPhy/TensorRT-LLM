@@ -16,7 +16,8 @@
 # limitations under the License.
 
 import json
-import math
+import random
+from collections import deque
 from typing import Any, Iterable, List, Optional
 
 import click
@@ -122,6 +123,8 @@ class MMLU(Evaluator):
                  system_prompt: Optional[str] = None,
                  chat_template_kwargs: Optional[dict[str, Any]] = None,
                  output_dir: Optional[str] = None):
+        if num_samples is not None and num_samples < 0:
+            raise ValueError("num_samples must be non-negative")
         super().__init__(random_seed=random_seed,
                          apply_chat_template=apply_chat_template,
                          system_prompt=system_prompt,
@@ -130,11 +133,8 @@ class MMLU(Evaluator):
         if dataset_path is None:
             dataset_path = self.dowload_dataset()
         self.dataset_path = dataset_path
-        if num_samples is None:
-            self.num_samples_per_subject = None
-        else:
-            self.num_samples_per_subject = math.ceil(
-                num_samples / len(self.SUBJECT_TO_SUBCATEGORIES))
+        self.num_samples = num_samples
+        self._quota_seed = random_seed
         self.num_fewshot = num_fewshot
 
     def dowload_dataset(self):
@@ -183,17 +183,42 @@ class MMLU(Evaluator):
             prompt += self.format_example(train_df, i)
         return prompt
 
+    def _bounded_test_sets(self, test_sets: dict[str, pd.DataFrame],
+                           limit: int) -> Iterable[tuple[str, pd.DataFrame]]:
+        if limit >= sum(map(len, test_sets.values())):
+            return test_sets.items()
+        subjects = [
+            subject for subject, frame in test_sets.items() if not frame.empty
+        ]
+        random.Random(self._quota_seed).shuffle(subjects)
+        remaining_subjects = deque(subjects)
+        counts = dict.fromkeys(subjects, 0)
+        # Round-robin quotas stay balanced until a subject runs out of rows.
+        for _ in range(limit):
+            subject = remaining_subjects.popleft()
+            counts[subject] += 1
+            if counts[subject] < len(test_sets[subject]):
+                remaining_subjects.append(subject)
+        return ((subject, frame.sample(counts[subject])
+                 if counts[subject] < len(frame) else frame)
+                for subject, frame in test_sets.items()
+                if counts.get(subject, 0))
+
     def generate_samples(self) -> Iterable[tuple]:
-        for subject in self.SUBJECT_TO_SUBCATEGORIES.keys():
+        if self.num_samples == 0:
+            return
+        test_sets: Iterable[tuple[str, pd.DataFrame]] = (
+            (subject,
+             pd.read_csv(f"{self.dataset_path}/test/{subject}_test.csv",
+                         header=None))
+            for subject in self.SUBJECT_TO_SUBCATEGORIES)
+        if self.num_samples is not None:
+            test_sets = self._bounded_test_sets(dict(test_sets),
+                                                self.num_samples)
+        for subject, test_df in test_sets:
             dev_df = pd.read_csv(f"{self.dataset_path}/dev/{subject}_dev.csv",
                                  header=None)
             train_prompt = self.gen_prompt(dev_df, subject, self.num_fewshot)
-
-            test_df = pd.read_csv(
-                f"{self.dataset_path}/test/{subject}_test.csv", header=None)
-            if self.num_samples_per_subject is not None and self.num_samples_per_subject < test_df.shape[
-                    0]:
-                test_df = test_df.sample(self.num_samples_per_subject)
 
             for i in range(test_df.shape[0]):
                 prompt_end = self.format_example(test_df,
@@ -264,7 +289,7 @@ class MMLU(Evaluator):
         "--num_samples",
         type=int,
         default=None,
-        help="Number of samples to run the evaluation; None means full dataset."
+        help="Maximum total samples across all subjects; None means full dataset."
     )
     @click.option("--num_fewshot",
                   type=int,
