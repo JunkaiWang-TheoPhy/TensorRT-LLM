@@ -130,6 +130,7 @@ class MMLU(Evaluator):
         if dataset_path is None:
             dataset_path = self.dowload_dataset()
         self.dataset_path = dataset_path
+        self._sample_seed = random_seed
         if num_samples is None:
             self.num_samples_per_subject = None
         else:
@@ -184,6 +185,8 @@ class MMLU(Evaluator):
         return prompt
 
     def generate_samples(self) -> Iterable[tuple]:
+        # Use one local stream across subjects and restart it on each pass.
+        sample_rng = np.random.RandomState(self._sample_seed)
         for subject in self.SUBJECT_TO_SUBCATEGORIES.keys():
             dev_df = pd.read_csv(f"{self.dataset_path}/dev/{subject}_dev.csv",
                                  header=None)
@@ -193,7 +196,8 @@ class MMLU(Evaluator):
                 f"{self.dataset_path}/test/{subject}_test.csv", header=None)
             if self.num_samples_per_subject is not None and self.num_samples_per_subject < test_df.shape[
                     0]:
-                test_df = test_df.sample(self.num_samples_per_subject)
+                test_df = test_df.sample(self.num_samples_per_subject,
+                                         random_state=sample_rng)
 
             for i in range(test_df.shape[0]):
                 prompt_end = self.format_example(test_df,

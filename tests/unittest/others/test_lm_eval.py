@@ -39,9 +39,11 @@ import importlib
 import os
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import click
+import numpy as np
 import pytest
 from click.testing import CliRunner
 
@@ -66,6 +68,31 @@ from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_mmlu_subsample_is_stable_across_evaluators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm.evaluate.mmlu import MMLU
+
+    subjects = ("anatomy", "astronomy")
+    monkeypatch.setattr(MMLU, "SUBJECT_TO_SUBCATEGORIES", dict.fromkeys(subjects))
+    for split in ("dev", "test"):
+        (tmp_path / split).mkdir()
+        for subject in subjects:
+            rows = "".join(f"{subject} question {i},a,b,c,d,A\n" for i in range(12))
+            (tmp_path / split / f"{subject}_{split}.csv").write_text(rows, encoding="utf-8")
+
+    primary = MMLU(dataset_path=str(tmp_path), num_samples=6, num_fewshot=0, random_seed=42)
+    expected = list(primary.generate_samples())
+    other = MMLU(dataset_path=str(tmp_path), num_samples=6, num_fewshot=0, random_seed=7)
+    assert list(other.generate_samples()) != expected
+    rng_state = np.random.get_state()
+    assert list(primary.generate_samples()) == expected
+    actual_state = np.random.get_state()
+    np.testing.assert_array_equal(actual_state[1], rng_state[1])
+    assert actual_state[2:] == rng_state[2:]
+    assert len(expected) == 6
 
 
 # ===========================================================================
